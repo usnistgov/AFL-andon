@@ -72,7 +72,7 @@ async function setup(options = {}) {
   vm.runInNewContext(source, {
     require: name => mocks[name] || mainRequire(name),
     __dirname: path.dirname(mainPath), process: runtime, console, setTimeout, clearTimeout, URL,
-    fetch: options.fetch
+    fetch: options.fetch, AbortSignal
   }, { filename: mainPath });
   await new Promise(resolve => setImmediate(resolve));
   const invoke = (channel, ...args) => handlers.get(channel)({ sender: {} }, ...args);
@@ -213,4 +213,35 @@ test('unavailable Tiled health does not produce error events through the IPC bou
   const result = await invoke('tiled-ping', 'tiled');
   assert.equal(result.ok, false);
   assert.equal(errors().length, 0);
+});
+
+
+test('existing Tiled rejects raw lifecycle and SSH controls before touching the backend', async () => {
+  const { operations, invoke } = await setup({ config: { observed: { server_type: 'tiled', tiled_mode: 'existing' } } });
+  for (const name of ['startServer', 'stopServer', 'restartServer', 'getServerLog', 'joinServer', 'connectWithAvailableKeys']) {
+    operations[name] = () => assert.fail(`unexpected backend operation ${name}`);
+  }
+  for (const channel of ['start-server', 'stop-server', 'restart-server', 'get-server-log', 'join-server', 'start-ssh-session', 'activate-server-log-stream']) {
+    const result = await invoke(channel, 'observed');
+    assert.equal(result.success, false);
+    assert.match(result.error, /monitored only/);
+  }
+});
+
+test('Tiled ping is a bounded metadata read and returns denial without an error modal', async () => {
+  const { invoke, errors, operations } = await setup({
+    config: { observed: { server_type: 'tiled', tiled_mode: 'existing', webview_url: 'http://127.0.0.1:8001/', config_file_location: '/profile.yml' } },
+    profile: { mode: 'local', apiKey: 'test-key' },
+    fetch: async (url, options) => {
+      assert.equal(String(url), 'http://127.0.0.1:8001/api/v1/metadata/');
+      assert.equal(options.method ?? 'GET', 'GET');
+      assert.equal(options.headers.Authorization, 'Apikey test-key');
+      assert.ok(options.signal instanceof AbortSignal);
+      return { ok: false, status: 401 };
+    }
+  });
+  operations.startServer = () => assert.fail('ping cannot start a service');
+  const result = await invoke('tiled-ping', 'observed');
+  assert.equal(result.statusCode, 401);
+  assert.deepEqual(errors(), []);
 });

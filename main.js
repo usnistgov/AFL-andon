@@ -12,6 +12,7 @@ const { installAndon } = require('./installation');
 const { getSshAuthentication } = require('./sshAuthentication');
 const { isExpectedWebviewNavigationAbort } = require('./electronErrors');
 const { loadTiledProfile } = require('./tiled/profile');
+const { isExistingTiled, existingTiledError } = require('./tiled/mode');
 const { registerTerminationHandlers, signalExitCodes } = require('./termination');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { errorText, inferErrorServers, ipcErrorServers, ServerLogErrors } = require('./errorReporting');
@@ -539,7 +540,9 @@ async function tiledDataPreview(serverName, entryId) {
 async function tiledPing(serverName) {
   const baseUrl = await getTiledBaseUrl(serverName);
   const url = new URL('api/v1/metadata/', baseUrl);
-  const response = await fetch(url, { headers: await getTiledRequestHeaders(serverName) });
+  const response = await fetch(url, {
+    headers: await getTiledRequestHeaders(serverName), redirect: 'error', signal: AbortSignal.timeout(3000)
+  });
   await response.body?.cancel();
   if (!response.ok) {
     return { ok: false, statusCode: response.status, reason: `HTTP ${response.status}`, url: url.toString() };
@@ -628,7 +631,7 @@ async function stopManagedServersForShutdown() {
   shutdownPromise = (async () => {
     try {
       if (sshOps) {
-        const serverNames = [...andonManagedServers];
+        const serverNames = [...andonManagedServers].filter(name => !isExistingTiled(sshOps.config?.[name]));
         sshOps.beginLocalShutdown?.(serverNames);
         log.info(`Stopping ${serverNames.length} Andon-managed server(s) before shutdown`);
         const stopGroup = async names => {
@@ -762,6 +765,7 @@ app.on('activate', () => {
 });
 
 handleIpc('start-server', async (event, serverName) => {
+  if (isExistingTiled(sshOps.config?.[serverName])) return { success: false, error: existingTiledError };
   log.info(`IPC: start-server requested for ${serverName}`);
   // Register before invoking the launcher: startServer can create a screen
   // and bind a port before a later health/detach check returns failure.
@@ -813,6 +817,7 @@ handleIpc('set-session-ssh-password', (_event, serverName, password) => {
 });
 
 handleIpc('stop-server', async (event, serverName) => {
+  if (isExistingTiled(sshOps.config?.[serverName])) return { success: false, error: existingTiledError };
   log.info(`IPC: stop-server requested for ${serverName}`);
   try {
     const result = await sshOps.stopServer(serverName);
@@ -836,6 +841,7 @@ handleIpc('stop-server', async (event, serverName) => {
 });
 
 handleIpc('restart-server', async (event, serverName) => {
+  if (isExistingTiled(sshOps.config?.[serverName])) return { success: false, error: existingTiledError };
   log.info(`IPC: restart-server requested for ${serverName}`);
   andonManagedServers.add(serverName);
   try {
@@ -868,6 +874,7 @@ handleIpc('restart-server', async (event, serverName) => {
 });
 
 handleIpc('activate-server-log-stream', (event, serverName) => {
+  if (isExistingTiled(sshOps.config?.[serverName])) return { success: false, error: existingTiledError };
   return activateSessionLogStream(serverName, event.sender);
 });
 
@@ -921,6 +928,7 @@ handleIpc('get-servers-by-host', (event) => {
 });
 
 handleIpc('get-server-log', async (event, serverName) => {
+  if (isExistingTiled(sshOps.config?.[serverName])) return { success: false, error: existingTiledError };
   log.info(`IPC: get-server-log for ${serverName}`);
   try {
     const result = await sshOps.getServerLog(serverName);
@@ -937,6 +945,7 @@ handleIpc('get-server-log', async (event, serverName) => {
 });
 
 handleIpc('join-server', async (event, serverName) => {
+  if (isExistingTiled(sshOps.config?.[serverName])) return { success: false, error: existingTiledError };
   log.info(`IPC: join-server for ${serverName}`);
   try {
     const result = await sshOps.joinServer(serverName);
@@ -1137,6 +1146,9 @@ handleIpc('add-server', async (event, { serverName, serverConfig }) => {
   log.info(`IPC: add-server ${serverName}`);
   log.debug(`add-server: Config:`, serverConfig);
   await sshOps.prepareTiledServer(serverConfig);
+  if (isExistingTiled(serverConfig) && andonManagedServers.has(serverName)) {
+    return { success: false, error: 'Stop this Andon-managed service before switching it to existing Tiled mode.' };
+  }
   sshOps.addServer(serverName, serverConfig);
   await sshOps.saveConfig();
   log.info(`add-server: ${serverName} added successfully`);
@@ -1147,6 +1159,9 @@ handleIpc('update-server', async (event, { serverName, serverConfig }) => {
   log.info(`IPC: update-server ${serverName}`);
   log.debug(`update-server: New config:`, serverConfig);
   await sshOps.prepareTiledServer(serverConfig);
+  if (isExistingTiled(serverConfig) && andonManagedServers.has(serverName)) {
+    return { success: false, error: 'Stop this Andon-managed service before switching it to existing Tiled mode.' };
+  }
   sshOps.updateServer(serverName, serverConfig);
   await sshOps.saveConfig();
   log.info(`update-server: ${serverName} updated successfully`);
@@ -1185,6 +1200,7 @@ handleIpc('save-config', async () => {
 const sshConnections = {};
 
 handleIpc('start-ssh-session', async (event, serverName) => {
+  if (isExistingTiled(sshOps.config?.[serverName])) return { success: false, error: existingTiledError };
   log.info(`IPC: start-ssh-session for ${serverName}`);
   
   // Close existing connection if any

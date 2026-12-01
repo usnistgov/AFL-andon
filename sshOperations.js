@@ -5,6 +5,7 @@ const os = require('os');
 const { isIP } = require('node:net');
 const { createLogger } = require('./logger');
 const { loadTiledProfile, getTiledConnection, isTiledProxy } = require('./tiled/profile');
+const { isExistingTiled, existingTiledError } = require('./tiled/mode');
 const { appendAflTiledConfig, updateAflTiledConfig } = require('./aflGlobalConfig');
 const { getSshAuthentication, getSshCredentialId } = require('./sshAuthentication');
 const TiledTunnel = require('./tiledTunnel');
@@ -181,6 +182,9 @@ class SSHOperations {
 
   async prepareTiledServer(server) {
     if (server.server_type !== 'tiled') return;
+    if (server.tiled_mode !== undefined && !['managed', 'existing'].includes(server.tiled_mode)) {
+      throw new Error('Invalid Tiled service mode.');
+    }
     if (!server.config_file_location) throw new Error('Tiled requires a config file location.');
     const profile = await loadTiledProfile(server.config_file_location, { loadApiKey: false });
     server.external_service = profile.mode === 'external';
@@ -411,6 +415,7 @@ class SSHOperations {
   }
 
   async connectWithAvailableKeys(serverName, timeout = 0, extraOptions = {}) {
+    if (isExistingTiled(this.config[serverName])) throw new Error(existingTiledError);
     const serverConfig = this.config[serverName];
     if (!serverConfig) {
       throw new Error(`Server not found: ${serverName}`);
@@ -489,6 +494,7 @@ class SSHOperations {
       this.releaseTiledTunnels(serverName);
     }
     this.config[serverName] = { ...this.config[serverName], ...serverConfig };
+    if (this.config[serverName].server_type !== 'tiled') delete this.config[serverName].tiled_mode;
   }
 
   toggleServerActive(serverName) {
@@ -682,7 +688,7 @@ class SSHOperations {
             Accept: 'application/vnd.api+json, application/json',
             ...(profile.apiKey ? { Authorization: `Apikey ${profile.apiKey}` } : {})
           },
-          signal: controller.signal
+          redirect: 'error', signal: controller.signal
         });
         await response.body?.cancel();
         return response.ok
@@ -1174,6 +1180,7 @@ class SSHOperations {
   }
 
   getJoinCommand(serverName) {
+    if (isExistingTiled(this.config[serverName])) throw new Error(existingTiledError);
     const serverConfig = this.config[serverName];
     if (!serverConfig) throw new Error(`Server not found: ${serverName}`);
     if (this.isDockerComposeManaged(serverConfig)) {
@@ -1188,6 +1195,7 @@ class SSHOperations {
   }
 
   async startServer(serverName, options = {}) {
+    if (isExistingTiled(this.config[serverName])) return { success: false, error: existingTiledError };
     log.info(`Starting server: ${serverName}`);
     this.stoppedServers.delete(serverName);
     const version = this.stopVersions.get(serverName) || 0;
@@ -1521,7 +1529,7 @@ class SSHOperations {
   beginLocalShutdown(serverNames) {
     const localNames = serverNames.filter(name => {
       const server = this.config[name];
-      return process.platform !== 'win32' && server && !server.external_service &&
+      return process.platform !== 'win32' && server && !server.external_service && !isExistingTiled(server) &&
         !this.isDockerComposeManaged(server) && isLocalHost(server.host) &&
         (!server.username || server.username === os.userInfo().username);
     });
@@ -1542,6 +1550,7 @@ class SSHOperations {
   }
 
   async stopServer(serverName) {
+    if (isExistingTiled(this.config[serverName])) return { success: false, error: existingTiledError };
     log.info(`Stopping server: ${serverName}`);
     const serverConfig = this.config[serverName];
     
@@ -1595,6 +1604,7 @@ class SSHOperations {
   }
 
   async restartServer(serverName, options = {}) {
+    if (isExistingTiled(this.config[serverName])) return { success: false, error: existingTiledError };
     log.info(`Restarting server: ${serverName}`);
     const serverConfig = this.config[serverName];
     if (this.isDockerComposeManaged(serverConfig)) {
@@ -1639,6 +1649,10 @@ class SSHOperations {
   }
 
   async getServerStatus(serverName) {
+    if (isExistingTiled(this.config[serverName])) {
+      const health = await this.probeServerHealth(serverName);
+      return { success: true, status: health.ok, external: true, health };
+    }
     const serverConfig = this.config[serverName];
     
     if (!serverConfig) {
@@ -1742,6 +1756,7 @@ class SSHOperations {
 
   // Get status for all servers on a given host in one call
   async getBatchServerStatus(host, serverName = this.getServerNameForHost(host)) {
+    if (isExistingTiled(this.config[serverName])) return { success: false, error: existingTiledError };
     
     if (!serverName || this.config[serverName]?.host !== host) {
       log.error(`No server configured for host ${host}`);
@@ -1790,7 +1805,7 @@ class SSHOperations {
     
     this.getServerEntries().forEach(([serverName, serverConfig]) => {
       if (!serverConfig.active) return;
-      if (serverConfig.external_service) return;
+      if (serverConfig.external_service || isExistingTiled(serverConfig)) return;
       
       const host = serverConfig.host;
       if (!hostMap[host]) {
@@ -1805,6 +1820,7 @@ class SSHOperations {
   }
   
   async getServerLog(serverName, lines = 200) {
+    if (isExistingTiled(this.config[serverName])) return { success: false, error: existingTiledError };
     log.info(`Getting log for ${serverName} (last ${lines} lines)`);
     const serverConfig = this.config[serverName];
     
@@ -1842,6 +1858,7 @@ class SSHOperations {
   }
 
   async getServerLogSize(serverName) {
+    if (isExistingTiled(this.config[serverName])) return { success: false, error: existingTiledError };
     const serverConfig = this.config[serverName];
     if (!serverConfig) return { success: false, error: `Server not found: ${serverName}` };
     if (this.isDockerComposeManaged(serverConfig)) return { success: true, size: 0 };
@@ -1854,6 +1871,7 @@ class SSHOperations {
   }
 
   async streamServerLog(serverName, startOffset, handlers = {}) {
+    if (isExistingTiled(this.config[serverName])) throw new Error(existingTiledError);
     const serverConfig = this.config[serverName];
     if (!serverConfig) throw new Error(`Server not found: ${serverName}`);
     const dockerCompose = this.isDockerComposeManaged(serverConfig);
@@ -1935,6 +1953,7 @@ class SSHOperations {
   }
 
   async joinServer(serverName) {
+    if (isExistingTiled(this.config[serverName])) return { success: false, error: existingTiledError };
     log.info(`Joining server session: ${serverName}`);
     const serverConfig = this.config[serverName];
     
@@ -1958,7 +1977,7 @@ class SSHOperations {
   }
 
   getServerForHost(host) {
-    const entry = Object.entries(this.config).find(([, cfg]) => cfg.host === host);
+    const entry = Object.entries(this.config).find(([, cfg]) => cfg.host === host && !isExistingTiled(cfg));
     if (!entry) {
       log.debug(`No server found for host ${host}`);
       return null;
@@ -1968,7 +1987,7 @@ class SSHOperations {
   }
 
   getServerNameForHost(host) {
-    const entry = Object.entries(this.config).find(([, cfg]) => cfg.host === host);
+    const entry = Object.entries(this.config).find(([, cfg]) => cfg.host === host && !isExistingTiled(cfg));
     return entry ? entry[0] : null;
   }
 

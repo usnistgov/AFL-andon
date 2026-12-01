@@ -7,9 +7,41 @@ const { Terminal } = require('@xterm/xterm');
 const { FitAddon } = require('@xterm/addon-fit');
 const JSONEditor = require('jsoneditor');
 const { createLogger, setLogSink } = require('./logger');
-const { serverActivityPresentation } = require('./serverStatus');
+const { serverActivityPresentation, isAflRestCard, restActivityPresentation } = require('./serverStatus');
 const { getSshAuthentication, getSshCredentialId } = require('./sshAuthentication');
+const { isExistingTiled } = require('./tiled/mode');
 const { ErrorDialog, inferErrorServers } = require('./errorReporting');
+const { loaderTarget, mountLoaderSelector } = require('./loaderSelector');
+const { mountUvvisControls } = require('./uvvisControls');
+let uvvisControls;
+const { mountCatchFill } = require('./catchFill');
+let catchFill;
+const { mountDeckReload } = require('./deckReload');
+let deckReload;
+
+let loaderSelector;
+function getLoaderSelector() {
+  return loaderSelector ??= mountLoaderSelector({
+    panel: document.getElementById('loader-selector'),
+    select: document.getElementById('loader-destination'),
+    load: document.getElementById('loader-load'),
+    tuning: document.getElementById('loader-tuning'),
+    baseline: document.getElementById('loader-baseline'),
+    samplingWindow: document.getElementById('loader-window'),
+    sustain: document.getElementById('loader-sustain'),
+    refresh: document.getElementById('loader-refresh'),
+    status: document.getElementById('loader-selector-status'),
+    webview: document.getElementById('server-webview'),
+    fetch: fetchFn,
+    readConfig: file => fs.promises.readFile(file, 'utf8'),
+    createOption: (text, value) => {
+      const option = document.createElement('option');
+      option.textContent = text;
+      option.value = value;
+      return option;
+    }
+  });
+}
 const {
   MAX_MERGED_LINES,
   decodeLogChunk,
@@ -497,7 +529,9 @@ function populateAflHostSelect() {
   const select = document.getElementById('config-host-select');
   if (!select) return;
   select.innerHTML = '';
-  const hosts = Array.from(new Set(Object.values(config || {}).map(c => c.host)));
+  const cards = serverNames().map(name => config[name]);
+  const sshHosts = new Set(cards.filter(card => !isExistingTiled(card)).map(card => card.host));
+  const hosts = [...new Set(cards.map(card => card.host))].filter(host => sshHosts.has(host));
   log.debug(`Populating AFL host select with ${hosts.length} hosts`);
   hosts.forEach(h => {
     const opt = document.createElement('option');
@@ -533,6 +567,7 @@ async function fetchQueueState(serverName) {
       return {
         ok: !!result?.ok,
         state: result?.state || null,
+        httpStatus: result?.statusCode,
         url: result?.url || url,
         reason: result?.reason || null
       };
@@ -543,9 +578,9 @@ async function fetchQueueState(serverName) {
     if (!response.ok) {
       const reason = `HTTP ${response.status} from ${url}`;
       log.debug(`${serverName}: ${reason}`);
-      return { ok: false, state: null, url, reason };
+      return { ok: false, state: null, url, reason, httpStatus: response.status };
     }
-    if (serverConfig.device) {
+    if (serverConfig.device && !isAflRestCard(serverConfig)) {
       return { ok: true, state: null, url };
     }
     let state;
@@ -561,7 +596,8 @@ async function fetchQueueState(serverName) {
       } catch (_) {
         state = body;
       }
-    } catch (_) {
+    } catch (error) {
+      if (isAflRestCard(serverConfig)) throw error;
       state = null;
     }
     log.debug(`${serverName}: Queue state = ${state || '(none)'}`);
@@ -577,10 +613,28 @@ async function fetchQueueState(serverName) {
   }
 }
 
+async function checkTiledConnection(serverName) {
+  const card = config?.[serverName];
+  const result = await fetchQueueState(serverName);
+  if (config?.[serverName] === card) updateServerStatusUI(serverName, null, result, true);
+}
+
 async function updateServerStatus(serverName) {
   try {
-    // For individual status updates (e.g. after server control operations),
-    // we still use direct status check
+    const serverConfig = config?.[serverName];
+    if (isExistingTiled(serverConfig)) {
+      if (serverConfig.active !== false) await checkTiledConnection(serverName);
+      return;
+    }
+    if (isAflRestCard(serverConfig)) {
+      if (serverConfig.active === false) return;
+      const queueResult = await fetchQueueState(serverName);
+      // A configuration edit or deactivation may land during the request.
+      if (config[serverName] !== serverConfig || serverConfig.active === false) return;
+      updateServerStatusUI(serverName, null, queueResult);
+      return;
+    }
+    // Non-REST cards keep their existing SSH and HTTP checks.
     const result = await ipcRenderer.invoke('get-server-status', serverName);
     const queueResult = await fetchQueueState(serverName);
 
@@ -594,28 +648,35 @@ async function updateServerStatus(serverName) {
 }
 
 // Update the UI with status information
-function updateServerStatusUI(serverName, screenResult, queueResult) {
+function updateServerStatusUI(serverName, screenResult, queueResult, tiledCheck = false) {
   const screenStatusElement = document.getElementById(`${serverName}-screen-status`);
   const httpStatusElement = document.getElementById(`${serverName}-http-status`);
-  const sshConnected = screenResult.success &&
+  const sshConnected = screenResult?.success &&
     !screenResult.sshDown &&
     !screenResult.authenticationRequired;
-  const serverStatus = serverActivityPresentation(queueResult);
-  if (startedServers.has(serverName)) {
+  const serverStatus = screenResult ? serverActivityPresentation(queueResult) : restActivityPresentation(queueResult);
+  if (!screenResult || startedServers.has(serverName)) {
     if (queueResult?.ok) {
       queueHealthWarnings.delete(serverName);
     } else if (queueResult?.reason && queueHealthWarnings.get(serverName) !== queueResult.reason) {
       queueHealthWarnings.set(serverName, queueResult.reason);
-      log.warn(`${serverName}: Queue state unavailable: ${queueResult.reason}`);
+      const check = tiledCheck ? 'Tiled API check failed' : 'Queue state unavailable';
+      log.warn(`${serverName}: ${check}: ${queueResult.reason}`);
     }
-    if (screenResult.error) {
+    if (screenResult?.error) {
       errorDialog.reportOnce(`ssh:${serverName}`, serverName, screenResult.error);
     } else if (sshConnected) {
       errorDialog.resolve(`ssh:${serverName}`);
     }
   }
   
-  if (screenStatusElement) {
+  const updateSshBadge = !tiledCheck || isExistingTiled(config[serverName]);
+  if (screenStatusElement && updateSshBadge) screenStatusElement.hidden = !screenResult;
+  if (screenStatusElement && !screenResult && updateSshBadge) {
+    screenStatusElement.textContent = '';
+    screenStatusElement.title = '';
+  }
+  if (screenStatusElement && screenResult) {
     screenStatusElement.textContent = sshConnected ? 'SSH UP' : 'SSH DOWN';
     screenStatusElement.className = `status-indicator ${sshConnected ? 'status-up' : 'status-down'}`;
     if (screenResult.authenticationRequired) {
@@ -640,17 +701,16 @@ function updateServerStatusUI(serverName, screenResult, queueResult) {
   if (httpStatusElement) {
     httpStatusElement.textContent = serverStatus.label;
     httpStatusElement.className = `status-indicator ${serverStatus.cardClass}`;
-    httpStatusElement.title = serverStatus.state === 'down'
-      ? (queueResult?.reason || 'The server HTTP API is not reachable.')
-      : '';
+    httpStatusElement.title = queueResult?.reason || (serverStatus.state === 'down'
+      ? 'The server HTTP API is not reachable.' : '');
   }
 
-  updateTabStatus(serverName, queueResult, screenResult);
-  logServerStatusChange(serverName, sshConnected, serverStatus.state);
+  updateTabStatus(serverName, queueResult, tiledCheck);
+  logServerStatusChange(serverName, screenResult ? sshConnected : null, serverStatus.label);
 }
 
-function logServerStatusChange(serverName, sshConnected, serverState) {
-  const status = `${sshConnected ? 'SSH UP' : 'SSH DOWN'}, SERVER ${serverState.toUpperCase()}`;
+function logServerStatusChange(serverName, sshConnected, label) {
+  const status = sshConnected === null ? label : `${sshConnected ? 'SSH UP' : 'SSH DOWN'}, ${label}`;
   if (displayedServerStatuses.get(serverName) === status) return;
   displayedServerStatuses.set(serverName, status);
   log.info(`${serverName}: status changed to ${status}`);
@@ -660,6 +720,10 @@ function showServerDownStatus(serverName, disconnected = false) {
   queueHealthWarnings.delete(serverName);
   const screenStatusElement = document.getElementById(`${serverName}-screen-status`);
   const httpStatusElement = document.getElementById(`${serverName}-http-status`);
+  if (isAflRestCard(config[serverName])) {
+    updateServerStatusUI(serverName, null, { pending: true });
+    return;
+  }
   if (screenStatusElement) {
     screenStatusElement.textContent = 'SSH DOWN';
     screenStatusElement.className = 'status-indicator status-down';
@@ -674,25 +738,34 @@ function showServerDownStatus(serverName, disconnected = false) {
       ? 'Andon is no longer polling this server.'
       : '';
   }
-  updateTabStatus(serverName, { ok: false }, { status: false });
-  logServerStatusChange(serverName, false, 'down');
+  updateTabStatus(serverName, { ok: false });
+  logServerStatusChange(serverName, false, 'SERVER DOWN');
 }
 
 // Batch update server statuses by host
 async function batchUpdateServerStatuses() {
+  const restChecks = serverNames()
+    .filter(name => config[name]?.active !== false && (isAflRestCard(config[name]) || isExistingTiled(config[name])))
+    .map(name => updateServerStatus(name));
+  await Promise.all([...restChecks, batchUpdateSshStatuses()]);
+}
+
+async function batchUpdateSshStatuses() {
   try {
+    const sshServers = [...startedServers].filter(name => config[name] && !isAflRestCard(config[name]) && !isExistingTiled(config[name]));
+    if (sshServers.length === 0) return;
     // Get servers grouped by host, keeping only servers started by this
     // Andon session. This avoids probing launchers that have not been started.
     const allByHost   = await ipcRenderer.invoke('get-servers-by-host');
     const startedGroups = new Map();
 
-    const externalServers = [...startedServers].filter(name => config[name]?.external_service);
+    const externalServers = sshServers.filter(name => config[name]?.external_service);
     await Promise.all(externalServers.map(name => updateServerStatus(name)));
 
     for (const [host, names] of Object.entries(allByHost)) {
       for (const name of names) {
         const server = config[name];
-        if (!startedServers.has(name) || !server) continue;
+        if (!startedServers.has(name) || !server || isAflRestCard(server) || isExistingTiled(server)) continue;
         const groupId = `${getSshCredentialId(server)}:${getSshAuthentication(server)}`;
         if (!startedGroups.has(groupId)) startedGroups.set(groupId, { host, servers: [] });
         startedGroups.get(groupId).servers.push(name);
@@ -712,7 +785,7 @@ async function batchUpdateServerStatuses() {
           // Authentication and Screen sessions belong to an SSH account.
           log.debug(`SSH check failed for ${servers[0]}, marking its group as down`);
           servers.forEach(serverName => {
-            updateServerStatusUI(serverName, batchResult, false);
+            if (!isAflRestCard(config[serverName]) && !isExistingTiled(config[serverName])) updateServerStatusUI(serverName, batchResult, false);
           });
           return;
         }
@@ -746,7 +819,7 @@ async function batchUpdateServerStatuses() {
             }
 
             // Update the UI
-            if (startedServers.has(serverName)) {
+            if (startedServers.has(serverName) && !isAflRestCard(config[serverName]) && !isExistingTiled(config[serverName])) {
               updateServerStatusUI(serverName, screenStatus, queueResult);
             }
           })
@@ -759,6 +832,7 @@ async function batchUpdateServerStatuses() {
 }
 
 async function controlServer(serverName, action) {
+  if (isExistingTiled(config?.[serverName])) return;
   log.info(`Controlling server ${serverName}: ${action}`);
   const disconnectOnly = action === 'stop' &&
     config?.[serverName]?.tiled_management?.type === 'docker_compose';
@@ -931,12 +1005,13 @@ function createServerTabs() {
     li.className = 'tab-item';
     li.dataset.server = serverName;
     const icon = document.createElement('div');
-    icon.className = 'tab-icon status-red';
+    const rest = isAflRestCard(serverConfig) || isExistingTiled(serverConfig);
+    icon.className = rest ? 'tab-icon' : 'tab-icon status-red';
     icon.textContent = serverConfig.icon || serverName.charAt(0).toUpperCase();
     li.appendChild(icon);
-    li.dataset.status = 'down';
-    li.title = `${serverName}: DOWN`;
-    li.setAttribute('aria-label', `${serverName}: down`);
+    li.dataset.status = rest ? 'pending' : 'down';
+    li.title = `${serverName}: ${rest ? 'API NOT CHECKED' : 'DOWN'}`;
+    li.setAttribute('aria-label', `${serverName}: ${rest ? 'API not checked' : 'down'}`);
     li.onclick = () => openServerWebview(serverName);
     tabList.appendChild(li);
   });
@@ -955,17 +1030,18 @@ function createServerTabs() {
   log.debug(`Created tabs for ${activeCount} active servers`);
 }
 
-function updateTabStatus(serverName, queueResult, screenResult = {}) {
+function updateTabStatus(serverName, queueResult, tiledCheck = false) {
   const tab = document.querySelector(`.tab-item[data-server="${serverName}"] .tab-icon`);
   if (!tab) return;
-  tab.classList.remove('status-green','status-yellow','status-red');
-  const presentation = serverActivityPresentation(queueResult);
+  tab.classList.remove('status-green','status-yellow','status-red','status-white');
+  const rest = tiledCheck || isAflRestCard(config[serverName]) || isExistingTiled(config[serverName]);
+  const presentation = rest ? restActivityPresentation(queueResult) : serverActivityPresentation(queueResult);
   tab.classList.add(presentation.sidebarClass);
   const button = tab.closest('.tab-item');
   if (button) {
     button.dataset.status = presentation.state;
-    button.title = `${serverName}: ${presentation.state.toUpperCase()}`;
-    button.setAttribute('aria-label', `${serverName}: ${presentation.state}`);
+    button.title = `${serverName}: ${rest ? presentation.label : presentation.state.toUpperCase()}`;
+    button.setAttribute('aria-label', `${serverName}: ${rest ? presentation.label : presentation.state}`);
   }
 }
 
@@ -980,6 +1056,12 @@ function setActiveTab(name) {
   const webviewContainer = document.getElementById('webview-container');
   const settings = document.getElementById('settings-panel');
   const allLogs = document.getElementById('all-logs-panel');
+  const operatorCard = !['andon', 'settings', 'all-logs'].includes(name) && config?.[name];
+  if (loaderTarget(operatorCard)) void getLoaderSelector().show(operatorCard);
+  else void loaderSelector?.show(null);
+  uvvisControls?.show(operatorCard);
+  catchFill?.show(operatorCard);
+  deckReload?.show(operatorCard);
   if (name === 'andon') {
     webviewContainer.style.display = 'none';
     settings.style.display = 'none';
@@ -1106,7 +1188,10 @@ function createServerControls(serverName) {
 
   const infoElement = document.createElement('div');
   infoElement.className = 'server-info';
-  infoElement.textContent = `SSH: ${serverConfig.username}@${serverConfig.host}, HTTP: ${serverConfig.host}:${serverConfig.httpPort}`;
+  const existingTiled = isExistingTiled(serverConfig);
+  infoElement.textContent = existingTiled
+    ? `Monitor only · ${serverConfig.webview_url || `http://${serverConfig.host}:${serverConfig.httpPort}/`}`
+    : `SSH: ${serverConfig.username}@${serverConfig.host}, HTTP: ${serverConfig.host}:${serverConfig.httpPort}`;
   container.appendChild(infoElement);
 
   const statusContainer = document.createElement('div');
@@ -1114,20 +1199,34 @@ function createServerControls(serverName) {
 
   const screenStatusElement = document.createElement('span');
   screenStatusElement.id = `${serverName}-screen-status`;
-  screenStatusElement.textContent = 'SSH DOWN';
+  const rest = isAflRestCard(serverConfig) || existingTiled;
+  screenStatusElement.hidden = rest;
+  screenStatusElement.textContent = rest ? '' : 'SSH DOWN';
   screenStatusElement.className = 'status-indicator status-down';
   statusContainer.appendChild(screenStatusElement);
 
   const httpStatusElement = document.createElement('span');
   httpStatusElement.id = `${serverName}-http-status`;
-  httpStatusElement.textContent = 'SERVER DOWN';
-  httpStatusElement.className = 'status-indicator status-down';
+  httpStatusElement.textContent = rest ? restActivityPresentation({ pending: true }).label : 'SERVER DOWN';
+  httpStatusElement.className = rest ? 'status-indicator' : 'status-indicator status-down';
+
   statusContainer.appendChild(httpStatusElement);
 
   container.appendChild(statusContainer);
 
   const controlsContainer = document.createElement('div');
   controlsContainer.className = 'controls';
+
+  if (serverConfig.server_type === 'tiled') {
+    const button = document.createElement('button');
+    button.textContent = 'Check connection';
+    button.onclick = () => checkTiledConnection(serverName);
+    controlsContainer.appendChild(button);
+  }
+  if (existingTiled) {
+    container.appendChild(controlsContainer);
+    return container;
+  }
 
   ['start', 'stop', 'restart'].forEach(action => {
     const button = document.createElement('button');
@@ -1175,6 +1274,7 @@ function openServerModal(serverName = null) {
     form.elements['server-type'].value = server.server_type === 'tiled'
       ? 'tiled'
       : (server.script_file_location || server.server_script ? 'script' : 'module');
+    form.elements['server-tiled-mode'].value = isExistingTiled(server) ? 'existing' : 'managed';
     form.elements['server-script'].value = server.script_file_location || server.server_script || '';
     form.elements['server-script'].dataset.localFile = server.script_file_location || '';
     form.elements['server-module'].value = server.server_module || '';
@@ -1193,6 +1293,7 @@ function openServerModal(serverName = null) {
     form.reset();
     form.elements['server-name'].disabled = false;
     form.elements['server-type'].value = 'script';
+    form.elements['server-tiled-mode'].value = 'managed';
     form.elements['server-ssh-authentication'].value = 'key';
     form.elements['server-shell'].value = 'bash';
     form.elements['server-device'].checked = false;
@@ -1205,7 +1306,6 @@ function openServerModal(serverName = null) {
   }
 
   updateServerTypeFields();
-  updateEnvTypeFields();
   modal.style.display = 'block';
 }
 
@@ -1237,7 +1337,17 @@ function updateServerTypeFields() {
   const configInput = document.getElementById('server-config-file-location');
   const isTiled = serverType === 'tiled';
   document.getElementById('config-file-group').style.display = serverType === 'script' ? 'none' : 'block';
-  document.getElementById('ssh-authentication-group').style.display = 'block';
+  const tiledMode = document.getElementById('server-tiled-mode');
+  const existingTiled = isTiled && tiledMode.value === 'existing';
+  document.getElementById('tiled-mode-group').style.display = isTiled ? 'block' : 'none';
+  tiledMode.disabled = !isTiled;
+  document.getElementById('ssh-authentication-group').style.display = existingTiled ? 'none' : 'block';
+  document.getElementById('server-ssh-authentication').disabled = existingTiled;
+  for (const id of ['server-username', 'server-screen-name']) {
+    const input = document.getElementById(id);
+    input.closest('.form-group').style.display = existingTiled ? 'none' : 'block';
+    input.disabled = existingTiled;
+  }
   configInput.required = isTiled;
   configInput.placeholder = isTiled ? '/path/to/tiled_config.yml' : '/path/to/server-config.json';
   for (const id of ['server-http-port', 'server-status-url', 'server-webview-url']) {
@@ -1247,9 +1357,9 @@ function updateServerTypeFields() {
   }
   document.getElementById('server-http-port').required = !isTiled;
   document.getElementById('server-shell').closest('.form-group').style.display = isTiled ? 'none' : 'block';
-  document.getElementById('server-env-type').closest('.form-group').style.display = 'block';
-  document.getElementById('conda-group').style.display = document.getElementById('server-env-type').value === 'conda' ? 'block' : 'none';
-  document.getElementById('virtualenv-group').style.display = document.getElementById('server-env-type').value === 'pip' ? 'block' : 'none';
+  document.getElementById('server-env-type').closest('.form-group').style.display = existingTiled ? 'none' : 'block';
+  document.getElementById('conda-group').style.display = !existingTiled && document.getElementById('server-env-type').value === 'conda' ? 'block' : 'none';
+  document.getElementById('virtualenv-group').style.display = !existingTiled && document.getElementById('server-env-type').value === 'pip' ? 'block' : 'none';
   updateConfigLocationOptions();
 }
 
@@ -1307,6 +1417,7 @@ async function handleServerFormSubmit(event) {
   const serverType = form.elements['server-type'].value;
   if (serverType === 'tiled') {
     serverConfig.server_type = 'tiled';
+    serverConfig.tiled_mode = form.elements['server-tiled-mode'].value;
     serverConfig.server_module = '';
     serverConfig.server_script = '';
     serverConfig.script_file_location = '';
@@ -1358,9 +1469,9 @@ async function handleServerFormSubmit(event) {
   }
 
   if (editingServer) {
-    await updateServer(editingServer, serverConfig);
+    if (!(await updateServer(editingServer, serverConfig))) return;
   } else {
-    await addServer(serverName, serverConfig);
+    if (!(await addServer(serverName, serverConfig))) return;
   }
 
   closeServerModal();
@@ -1375,9 +1486,11 @@ function closeServerModal() {
 
 async function addServer(serverName, serverConfig) {
   log.info(`Adding new server: ${serverName}`);
-  await ipcRenderer.invoke('add-server', { serverName, serverConfig });
+  const result = await ipcRenderer.invoke('add-server', { serverName, serverConfig });
+  if (!result?.success) return false;
   await loadConfig();
   renderServers();
+  return true;
 }
 
  async function updateServer(serverName, serverConfig) {
@@ -1387,9 +1500,11 @@ async function addServer(serverName, serverConfig) {
     activeTab = 'andon';
     setActiveTab(activeTab);
   }
-  await ipcRenderer.invoke('update-server', { serverName, serverConfig });
+  const result = await ipcRenderer.invoke('update-server', { serverName, serverConfig });
+  if (!result?.success) return false;
   await loadConfig();
   renderServers();
+  return true;
 }
 
 async function removeServer(serverName) {
@@ -1569,6 +1684,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   // by the bundled Tiled page; ordinary server webviews do not call it.
   const webview = document.getElementById('server-webview');
   webview.setAttribute('preload', pathToFileURL(path.join(__dirname, 'tiled-webview-preload.js')).toString());
+  uvvisControls = mountUvvisControls(document, webview);
+  const ot2Action = { owner: null };
+  catchFill = mountCatchFill(document, webview, { actionLock: ot2Action });
+  deckReload = mountDeckReload(document, webview, ot2Action);
 
   // Set up event listeners
   document.getElementById('add-server-btn').addEventListener('click', () => openServerModal());
@@ -1577,6 +1696,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // document.getElementById('import-config-btn').addEventListener('click', importConfig);
   // document.getElementById('import-ssh-key-btn').addEventListener('click', importSSHKey);
   document.getElementById('server-type').addEventListener('change', updateServerTypeFields);
+  document.getElementById('server-tiled-mode').addEventListener('change', updateServerTypeFields);
   document.getElementById('browse-server-script').addEventListener('click', browseServerScript);
   document.getElementById('browse-server-config').addEventListener('click', browseServerConfig);
   document.getElementById('server-env-type').addEventListener('change', updateEnvTypeFields);
@@ -1671,9 +1791,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   let statusJobRunning = false;
 
-  log.info('Starting status update interval for Andon-started servers (500ms)');
+  log.info('Starting dashboard status update interval (500ms)');
   setInterval(async () => {
-    if (statusJobRunning || !config || startedServers.size === 0) return;
+    if (statusJobRunning || !config) return;
     statusJobRunning = true;
     try {
       await batchUpdateServerStatuses();

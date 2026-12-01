@@ -267,3 +267,162 @@ test('an SSH status error still blocks even when HTTP health is unavailable', as
   assert.equal(elements['error-dialog'].open, true);
   assert.equal(elements['error-list'].children[0].children[2].textContent, 'SSH authentication failed');
 });
+
+function restFixture(overrides = {}) {
+  return { host: 'workstation', httpPort: 5005, username: 'operator', active: true,
+    server_type: 'module', server_module: 'AFL.automation.prepare.OT2Prepare -i', ...overrides };
+}
+
+async function setupRestDashboard(config, fetch, extraIpc) {
+  const calls = [];
+  const requests = [];
+  const harness = setupRenderer(async (channel, ...args) => {
+    calls.push([channel, ...args]);
+    const reply = extraIpc?.(channel, ...args);
+    if (reply !== undefined) return reply;
+    if (channel === 'get-servers-by-host') return { workstation: Object.keys(config) };
+    if (channel.includes('server-status')) return { success: false, sshDown: true, error: 'SSH command timed out' };
+    return { events: [] };
+  }, { fetch: async (url, options) => { requests.push(String(url)); return fetch(String(url), options); } });
+  await harness.initialize();
+  calls.length = 0;
+  harness.context.fixtureConfig = config;
+  vm.runInContext('config = fixtureConfig;', harness.context);
+  for (const name of Object.keys(config)) {
+    harness.elements[`${name}-screen-status`] = { textContent: 'SSH UP' };
+    harness.elements[`${name}-http-status`] = {};
+  }
+  return { ...harness, calls, requests };
+}
+
+for (const [body, label] of [['Paused', 'SERVER PAUSED'], ['Active', 'SERVER BUSY'], ['Busy', 'SERVER BUSY'], ['Ready', 'SERVER READY']]) {
+  test(`individual REST refresh displays ${body} without probing SSH`, async () => {
+    const { context, calls, requests, elements } = await setupRestDashboard({ ot2: restFixture() },
+      async () => ({ ok: true, text: async () => body }));
+    await context.updateServerStatus('ot2');
+    assert.deepEqual(calls, []);
+    assert.deepEqual(requests, ['http://workstation:5005/queue_state']);
+    assert.equal(elements['ot2-http-status'].textContent, label);
+    assert.equal(elements['ot2-screen-status'].hidden, true);
+    assert.equal(elements['error-dialog'].open, false);
+  });
+}
+
+for (const [kind, label, fetch] of [
+  ['no reply', 'API NOT RESPONDING', async () => { throw new Error('fetch failed'); }],
+  ['timeout', 'API NOT RESPONDING', async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }],
+  ['HTTP error', 'API HTTP 503', async () => ({ ok: false, status: 503 })],
+  ['empty body', 'API STATE UNKNOWN', async () => ({ ok: true, text: async () => '' })]
+]) {
+  test(`REST ${kind} is visible without an SSH probe or modal`, async () => {
+    const { context, calls, elements } = await setupRestDashboard({ ot2: restFixture() }, fetch);
+    await context.batchUpdateServerStatuses();
+    assert.deepEqual(calls, []);
+    assert.equal(elements['ot2-http-status'].textContent, label);
+    assert.equal(elements['ot2-screen-status'].hidden, true);
+    assert.equal(elements['error-dialog'].open, false);
+  });
+}
+
+test('mixed polling probes only non-REST SSH cards and isolates their failures', async () => {
+  const { context, calls, requests, elements } = await setupRestDashboard({
+    ot2: restFixture(), uv: restFixture({ status_url: 'http://workstation:5051/queue_state', device: true }),
+    inactive: restFixture({ active: false, httpPort: 5006 }),
+    simple: restFixture({ device: true, status_url: 'http://workstation:8080/health' }),
+    tiled: restFixture({ server_type: 'tiled', status_url: 'http://workstation:8001/healthz' })
+  }, async () => ({ ok: true, text: async () => 'Paused' }));
+  vm.runInContext("['ot2', 'simple', 'tiled'].forEach(name => startedServers.add(name));", context);
+  await context.batchUpdateServerStatuses();
+  assert.deepEqual(calls, [['get-servers-by-host'], ['get-batch-server-status', 'workstation', 'simple']]);
+  assert.deepEqual(requests.sort(), ['http://workstation:5005/queue_state', 'http://workstation:5051/queue_state']);
+  assert.equal(elements['ot2-http-status'].textContent, 'SERVER PAUSED');
+  assert.equal(elements['uv-http-status'].textContent, 'SERVER PAUSED');
+  assert.equal(elements['simple-screen-status'].textContent, 'SSH DOWN');
+  assert.equal(elements['tiled-http-status'].textContent, 'SERVER DOWN');
+  assert.deepEqual(elements['error-list'].children.map(entry => entry.children[0].textContent).sort(), ['simple', 'tiled']);
+});
+
+for (const action of ['start', 'stop', 'restart', 'log']) {
+  test(`REST ${action} still reports explicit SSH management errors`, async () => {
+    const channel = action === 'log' ? 'get-server-log' : `${action}-server`;
+    const { context, calls, elements } = await setupRestDashboard({ ot2: restFixture() },
+      async () => { throw new Error('unneeded fetch'); },
+      name => name === channel ? { success: false, sshDown: true, error: 'Exact management failure' } : undefined);
+    if (action === 'log') await context.viewServerLog('ot2');
+    else await context.controlServer('ot2', action);
+    assert.deepEqual(calls, [action === 'log' ? [channel, 'ot2', 200] : [channel, 'ot2']]);
+    assert.equal(elements['error-dialog'].open, true);
+    assert.equal(elements['error-list'].children[0].children[2].textContent, 'Exact management failure');
+    assert.equal(elements['ot2-screen-status'].hidden, action === 'log' ? undefined : true);
+  });
+}
+
+
+test('existing Tiled auto-checks and offers only Check connection; managed and legacy retain controls', async () => {
+  const card = { server_type: 'tiled', host: 'localhost', httpPort: 8001, active: true };
+  let health = { ok: false, statusCode: 403, reason: 'HTTP 403' };
+  const { context, calls, elements } = await setupRestDashboard({
+    observer: { ...card, tiled_mode: 'existing' }, managed: { ...card, tiled_mode: 'managed' }, legacy: card
+  }, () => assert.fail('Tiled uses its native IPC'), channel => channel === 'tiled-ping' ? health : undefined);
+  await context.batchUpdateServerStatuses();
+  assert.deepEqual(calls.splice(0), [['tiled-ping', 'observer']]);
+  assert.equal(elements['observer-http-status'].textContent, 'API HTTP 403');
+  assert.equal(elements['observer-screen-status'].hidden, true);
+  assert.equal(elements['error-dialog'].open, false);
+  health = { ok: false, reason: 'fetch failed' };
+  await context.updateServerStatus('observer');
+  assert.deepEqual(calls.splice(0), [['tiled-ping', 'observer']]);
+  assert.equal(elements['observer-http-status'].textContent, 'API NOT RESPONDING');
+  health = { ok: true, statusCode: 200, state: 'ready' };
+  for (const name of ['observer', 'managed', 'legacy']) {
+    const buttons = context.createServerControls(name).children.find(child => child.className === 'controls').children;
+    const expected = ['Check connection'];
+    if (name !== 'observer') expected.push('Start', 'Stop', 'Restart', 'View Log', 'Join');
+    assert.deepEqual(buttons.map(button => button.textContent), expected);
+    await buttons[0].onclick();
+    assert.deepEqual(calls.splice(0), [['tiled-ping', name]]);
+    assert.equal(elements[`${name}-http-status`].textContent, 'SERVER READY');
+    if (name !== 'observer') assert.equal(elements[`${name}-screen-status`].textContent, 'SSH UP');
+  }
+});
+
+test('Tiled mode is selectable and restored when the Add/Edit form is reopened', async () => {
+  const card = { server_type: 'tiled', host: 'localhost', httpPort: 8001, active: true, config_file_location: '/tiled.yml' };
+  const saved = { legacy: card };
+  const { context, elements } = await setupRestDashboard(saved, undefined, (channel, payload) => {
+    if (!['add-server', 'update-server'].includes(channel)) return;
+    saved[payload.serverName] = JSON.parse(JSON.stringify(payload.serverConfig));
+    return { success: true };
+  });
+  const form = elements['server-form'];
+  form.elements = elements;
+  form.reset = () => {};
+  context.documentForTest = elements;
+  vm.runInContext(`
+    document.querySelector = () => ({});
+    for (const element of Object.values(documentForTest)) element.closest = () => ({ style: {} });
+    Option = function () {};
+  `, context);
+  const mode = elements['server-tiled-mode'];
+  context.openServerModal();
+  assert.equal(elements['tiled-mode-group'].style.display, 'none');
+  elements['server-type'].value = 'tiled';
+  context.updateServerTypeFields();
+  assert.equal(elements['tiled-mode-group'].style.display, 'block');
+  assert.equal(mode.value, 'managed');
+  mode.value = 'existing';
+  elements['server-name'].value = 'observed';
+  elements['server-config-file-location'].value = '/tiled.yml';
+  await context.handleServerFormSubmit({ preventDefault() {}, target: form });
+  assert.equal(saved.observed.tiled_mode, 'existing');
+  context.openServerModal('observed');
+  assert.equal(mode.value, 'existing');
+  mode.value = 'managed';
+  await context.handleServerFormSubmit({ preventDefault() {}, target: form });
+  assert.equal(saved.observed.tiled_mode, 'managed');
+  context.openServerModal('observed');
+  assert.equal(mode.value, 'managed');
+  context.openServerModal('legacy');
+  assert.equal(mode.value, 'managed');
+  assert.equal(saved.legacy.tiled_mode, undefined);
+});
