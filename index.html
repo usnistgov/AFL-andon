@@ -111,6 +111,47 @@
             margin-right: 5px;
         }
 
+        #loader-selector {
+            padding: 8px 12px;
+            border-bottom: 1px solid #aaa;
+        }
+
+        #loader-selector-status {
+            margin-top: 4px;
+            font-size: 0.9em;
+        }
+
+        #ot2-catch { padding: 8px 12px; border-bottom: 1px solid #aaa; }
+        #ot2-fields { display: flex; gap: 8px; align-items: center; overflow-x: auto; white-space: nowrap; }
+        #ot2-volume { width: 5em; }
+        #ot2-catch p { margin: 4px 0 0; font-size: 0.9em; }
+
+        #uvvis-panel {
+            padding: 8px 12px;
+            border-bottom: 1px solid #aaa;
+            max-height: 45vh;
+            overflow: auto;
+        }
+
+        #uvvis-panel h2 { margin: 0 0 6px; font-size: 1.1em; }
+        #uvvis-controls {
+            display: flex;
+            flex-wrap: nowrap;
+            align-items: center;
+            gap: 6px;
+            white-space: nowrap;
+            overflow-x: auto;
+        }
+        #uvvis-controls > * { flex: none; }
+        #uvvis-exposure, #uvvis-frames { width: 5em; }
+        #uvvis-history-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+        #uvvis-history-heading h3 { margin: 0; font-size: 0.95em; }
+        #uvvis-history-legend { margin: 4px 0 0; padding-left: 1.6em; font-size: 0.85em; }
+        #uvvis-history-plot { display: block; width: 100%; max-height: 185px; }
+        #uvvis-history-plot[hidden] { display: none; }
+        #uvvis-history-plot text { font-size: 12px; fill: currentColor; }
+        #uvvis-panel p { margin: 4px 0 0; font-size: 0.9em; }
+
         #server-webview {
             flex: 1;
             width: 100%;
@@ -682,6 +723,67 @@
                     <button id="webview-forward">→</button>
                     <button id="webview-refresh">↻</button>
                 </div>
+                <section id="loader-selector" hidden aria-label="Pneumatic loader destination controls">
+                    <label for="loader-destination">Loader destination</label>
+                    <select id="loader-destination" disabled></select>
+                    <span id="loader-tuning" hidden>
+                        <label for="loader-baseline">Pre-close baseline (s)</label>
+                        <input id="loader-baseline" type="number" min="0" step="any" required>
+                        <label for="loader-window">Sampling window (reads)</label>
+                        <input id="loader-window" type="number" min="1" step="1" required>
+                        <label for="loader-sustain">Sustain time (s)</label>
+                        <input id="loader-sustain" type="number" min="0" max="10" step="any" value="0"
+                            aria-describedby="loader-sustain-hint" disabled>
+                        <small id="loader-sustain-hint">0 or blank keeps the existing trigger.</small>
+                    </span>
+                    <button type="button" id="loader-load" disabled>Load to selected destination</button>
+                    <button type="button" id="loader-refresh">Refresh destinations</button>
+                    <div id="loader-selector-status" role="status"></div>
+                </section>
+                <section id="uvvis-panel" hidden aria-labelledby="uvvis-title">
+                    <h2 id="uvvis-title">UV–Vis raw spectrum</h2>
+                    <div id="uvvis-controls">
+                        <label for="uvvis-exposure">Integration time (s)</label>
+                        <input id="uvvis-exposure" type="number" min="0.000001" step="any" required>
+                        <label for="uvvis-frames">Frames</label>
+                        <input id="uvvis-frames" type="number" min="1" step="1" required>
+                        <button id="uvvis-take" type="button" disabled>Raw</button>
+                        <button id="uvvis-dark" type="button" aria-describedby="uvvis-shutter" disabled>Dark</button>
+                        <button id="uvvis-ref" type="button" aria-describedby="uvvis-shutter" disabled>Ref</button>
+                    </div>
+                    <p id="uvvis-shutter">Manual shutter: verify the dark or reference setup before queuing the corresponding task.</p>
+                    <p id="uvvis-action-status" role="status"></p>
+                    <div id="uvvis-history-heading">
+                        <h3>Recent completed spectra</h3>
+                        <button id="uvvis-history-refresh" type="button" disabled>Refresh history</button>
+                    </div>
+                    <p id="uvvis-history-status" role="status">Waiting for spectrum history…</p>
+                    <svg id="uvvis-history-plot" hidden viewBox="0 0 740 194" role="img"
+                         aria-label="Raw detector counts versus wavelength; older traces fade"></svg>
+                    <ol id="uvvis-history-legend" aria-label="Spectra, newest first"></ol>
+                </section>
+                <section id="ot2-deck" hidden aria-label="OT-2 deck reload" style="padding: 8px 12px">
+                    <button type="button" id="ot2-deck-preview">Reload last known deck</button>
+                    <div id="ot2-deck-review" hidden>
+                        <p id="ot2-deck-summary" style="white-space: pre-line"></p>
+                        <label><input id="ot2-deck-confirm" type="checkbox"> Deck, stock identities and levels, tip wells and sample wells match the saved state. No tips are attached; robot and loader are clear and idle.</label>
+                        <button type="button" id="ot2-deck-restore" disabled>Confirm software reload</button>
+                    </div>
+                    <p id="ot2-deck-status" role="status"></p>
+                </section>
+                <section id="ot2-catch" hidden aria-label="OT-2 catch fill">
+                    <div id="ot2-fields">
+                        <label for="ot2-material">Material</label>
+                        <select id="ot2-material"><option value="">Select material</option></select>
+                        <label for="ot2-volume">Volume (µL)</label>
+                        <input id="ot2-volume" type="number" min="100" max="300" step="1" required>
+                        <button id="ot2-fill" type="button" disabled>Fill catch</button>
+                        <button id="ot2-refresh" type="button">Refresh</button>
+                    </div>
+                    <p><label><input id="ot2-confirm" type="checkbox"> I verified the catch is empty, the loader arm is clear, and the assigned tip and stock match the deck.</label></p>
+                    <p id="ot2-info" role="status"></p>
+                    <p id="ot2-action" role="status"></p>
+                </section>
                 <webview id="server-webview" allowpopups></webview>
             </div>
         </div>
@@ -756,6 +858,14 @@
                         <option value="module">Module</option>
                         <option value="tiled">Tiled</option>
                     </select>
+                </div>
+                <div class="form-group" id="tiled-mode-group" style="display: none;">
+                    <label for="server-tiled-mode">Tiled service mode:</label>
+                    <select id="server-tiled-mode">
+                        <option value="managed">Managed by Andon</option>
+                        <option value="existing">Use existing Tiled server</option>
+                    </select>
+                    <small>Existing mode checks the API without controlling the service. It does not change driver routing.</small>
                 </div>
                 <div class="form-group" id="script-group">
                     <label for="server-script">Server Script:</label>

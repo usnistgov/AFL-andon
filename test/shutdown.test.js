@@ -36,7 +36,8 @@ async function setup(t, { env = {}, stopFailure = null } = {}) {
   let finishStops;
   const stopGate = new Promise(resolve => { finishStops = resolve; });
   class SSHOperations {
-    config = { nas: { server_type: 'tiled' } };
+    config = { nas: { server_type: 'tiled' }, observer: { server_type: 'tiled', tiled_mode: 'existing' } };
+    beginLocalShutdown(names) { assert.equal(names.includes('observer'), false); }
     async initialize() {}
     async startServer(name) { return { success: name !== 'failed' }; }
     async restartServer() { return { success: true }; }
@@ -82,6 +83,8 @@ async function setup(t, { env = {}, stopFailure = null } = {}) {
     await handlers.get('restart-server')(event, 'restarted');
     await handlers.get('start-server')(event, 'failed');
     await handlers.get('start-server')(event, 'nas');
+    await handlers.get('start-server')(event, 'observer');
+    await handlers.get('restart-server')(event, 'observer');
   };
   return { calls, app, runtime, finishStops, launch, errors };
 }

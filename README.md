@@ -324,6 +324,43 @@ API; it is not stored in `launchers.json` or exposed to the browser page. If
 the YAML has no key, Andon falls back to the latest `tiled_api_key` in the
 local `~/.afl/config.json`.
 
+### Monitor a Tiled server that is already running
+
+In **Add New Server** or **Edit**, choose **Tiled**, then set **Tiled service mode** to
+**Use existing Tiled server**. Supply the existing native server YAML (for a service reachable at the
+card's host and YAML port) or a client YAML with `uri` and `management.type: external`.
+**Check connection** reads Tiled metadata over HTTP. Existing cards also check automatically while
+active. Andon does not start, stop, restart, or join the service, including on quit.
+**Managed by Andon** is the default for cards saved without a mode and also offers **Check connection**.
+The mode changes service ownership only: active Tiled cards remain eligible for driver discovery
+and driver launch uses the existing Tiled routing and authentication rules.
+
+### AFL queue status and optional instrument controls
+
+Andon polls the REST queue of active AFL module cards and cards with an explicit
+`/queue_state` status URL. Queue status is separate from SSH: these cards still
+use their configured launcher for explicit Start, Stop, Restart, Log and Join.
+Other launcher types keep their existing status checks.
+
+The optional operator panels are **off by default**. Set `instrument_controls`
+inside an individual card in your local `launchers.json`, then reopen Andon. The
+card must be active, use a supported AFL module, and display its own operator
+page (`/` or `/new`) at its configured host and port. Only enable controls for
+services you trust and operate. Andon uses the page's existing login and does
+not store credentials for the panels. Examples below describe the JSON fields;
+no stock, deck or endpoint settings are inferred or installed.
+
+| `instrument_controls` field | Supported card and required service behavior |
+| --- | --- |
+| `"loader": {}` | `PneumaticPressureSampleCell` with a local, absolute-path JSON launch config containing unambiguous stopper labels and `load_dest_label` advertised by `/get_quickbar`. Optional `tuning_destination` names one exact label. That destination requires both `preclose_baseline_s` and `sampling_window_reads` in the advertised arguments. Positive `sustain_s` additionally requires the matching range from `/get_load_trigger_capabilities`. The local config lists configured stops, not physical routing or monitor readiness. |
+| `"uvvis": true` | `SeabreezeUVVis` with `/uvvis_history` (or the older `/personal_uvvis_history` alias on HTTP 404). History supplies `state`, `can_acquire`, and `traces` with `uid`, `wavelength`, `counts`, and optional completion time, exposure and frame count. `measure_raw` and `save_reference` are explicit queued actions; refreshing the plot only reads completed spectra. |
+| `"deck_reload": true` | `OT2Prepare` with version 2 `/get_last_known_deck` and advertised `restore_last_known_deck`. The operator must verify the physical deck before confirming. Andon only accepts a completion for the same snapshot and native run; a blocked driver result is not a restore, and an older create-run contract is not supported. |
+| `"catch_fill": {…}` | `OT2Prepare` paired with a compatible loader. Supply `loader_origin` (HTTP(S) origin only), `stock_slot`, `tip_slot`, `destination` (deck slot followed by well), `stock_labware`, `tip_labware`, `destination_labware`, and `right_pipette` (a P300 single-channel model matching driver status). Requires compatible stock, deck, arm/limit, queue, and executed-transfer readbacks. The panel accepts 100–150 µL in one stroke or 200–300 µL in two and checks the preceding receipt before continuing. It does not load the cell or establish physical arrival. |
+
+The local panels are not a substitute for qualified deck, fluid-path, shutter or
+instrument procedures. An enqueue receipt is not completion. If a submission
+is ambiguous, reconcile the queue and physical state rather than retrying.
+
 ### External Tiled server profile
 
 To run a local AFL server that connects to an existing Tiled HTTP service, use
